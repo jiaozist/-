@@ -1,0 +1,22 @@
+# Python cache
+__pycache__/
+*.py[cod]
+*.pyo
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Notebook and editor artifacts
+.ipynb_checkpoints/
+.DS_Store
+
+# Training outputs
+runs/
+checkpoints/
+outputs/
+results/
+
+# Local dataset artifacts
+data/*.mat
