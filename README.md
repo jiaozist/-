@@ -1,108 +1,180 @@
-# Multi-Dataset Digit Recognition Benchmark
+# Multi-Dataset Lightweight Recognition Benchmark
 
-一个用于比较轻量特征方法与轻量 CNN 的数字识别实验项目。
+This project compares a traditional lightweight pipeline (`HOG + BP`) with a lightweight CNN baseline (`MobileNetV3-Small`) under a unified and reproducible evaluation protocol.
 
-当前项目提供两类模型：
+The current benchmark focuses on a deployment-oriented question:
 
-- `HOG + BP`：先提取 HOG 特征，再用轻量 MLP 分类
-- `MobileNetV3`：使用轻量级卷积网络作为对比基线
+> When two methods achieve similar accuracy, is the larger CNN still worth using once parameter count and inference latency are considered?
 
-当前脚本支持以下数据集：
+## Supported Datasets
 
 - `SVHN`
 - `MNIST`
 - `FashionMNIST`
 - `USPS`
+- `UFPR-AMR` (real industrial meter-reading scene, digit-level classification after preprocessing)
 
-这样可以覆盖两类实验场景：
+## Benchmark Design
 
-- 简单灰度图像分类
-- 真实街景数字识别
+### Methods
 
-## 项目结构
+- `HOG + BP`
+  Resize to `32x32`, convert to grayscale, extract HOG features, then classify with a lightweight MLP.
+- `MobileNetV3`
+  Resize to `32x32`, use 3-channel input, and train a lightweight CNN end-to-end.
+
+### Evaluation Dimensions
+
+- `Accuracy`
+- `Parameters`
+- `Inference Time`
+- `Confusion Matrix`
+- `Per-class Accuracy`
+
+### Dataset Roles
+
+- `MNIST / USPS`
+  Simple grayscale handwritten digit datasets with clean backgrounds.
+- `FashionMNIST`
+  A grayscale lightweight classification benchmark with more semantic variation.
+- `SVHN`
+  Natural-scene street-number dataset with color and background clutter.
+- `UFPR-AMR`
+  Real industrial meter-reading dataset. In this project it is converted into digit-level crops so it fits the same 10-class classification setting as the other datasets.
+
+## Reproducible Experiment Protocol
+
+The main experiment protocol is now fixed to:
+
+- `epochs = 20`
+- `lr = 1e-4`
+- `repeats = 3`
+- `val_ratio = 0.1`
+- best-checkpoint selection by validation accuracy
+
+The benchmark saves:
+
+- full config
+- per-repeat raw results
+- mean/std summaries
+- checkpoints
+- confusion matrices
+- per-class accuracy files
+
+## Project Structure
 
 ```text
 .
-├── data/               # 数据缓存目录（原始数据默认不上传）
-├── requirements.txt    # Python 依赖
-├── README.md           # 项目说明
-└── 算法.py              # 主实验脚本
+|-- data/                    # Cached datasets and processed UFPR-AMR digits
+|-- runs/                    # Experiment outputs
+|-- prepare_ufpr_amr.py      # UFPR-AMR preprocessing script
+|-- requirements.txt         # Python dependencies
+|-- README.md                # Project documentation
+`-- 算法.py                   # Main experiment script
 ```
 
-## 环境依赖
+## Environment Setup
 
-建议使用 Python 3.9 及以上版本。
-
-安装依赖：
+Recommended Python: `3.9+`
 
 ```bash
 pip install -r requirements.txt
 ```
 
-## 运行方式
+## UFPR-AMR Preparation
 
-默认运行：
+`UFPR-AMR` must be prepared before training. This project uses digit-level crops, not end-to-end meter reading.
+
+1. Obtain and extract the official UFPR-AMR dataset locally.
+2. Run:
 
 ```bash
-python3 算法.py
+python prepare_ufpr_amr.py --raw-root /path/to/extracted_ufpr_amr
 ```
 
-默认会执行：
+This creates:
+
+```text
+data/ufpr_amr_digits/
+|-- train/0 ... train/9
+`-- test/0 ... test/9
+```
+
+If the script cannot infer the official annotation format cleanly, it will fail with a descriptive error or leave examples in `metadata.json` under `skipped_examples`.
+
+## Main Usage
+
+### Default full benchmark
+
+```bash
+python 算法.py
+```
+
+This now runs:
 
 - `SVHN`
 - `MNIST`
 - `FashionMNIST`
+- `USPS`
+- `UFPR-AMR`
 
-指定数据集运行：
+with the default protocol:
+
+- `20 epochs`
+- `1e-4 learning rate`
+- `3 repeats`
+
+### Explicit full benchmark command
 
 ```bash
-python3 算法.py --datasets SVHN MNIST USPS --epochs 5
+python 算法.py --datasets SVHN MNIST FashionMNIST USPS UFPR-AMR --epochs 20 --lr 1e-4 --repeats 3
 ```
 
-快速烟雾测试：
+### Quick smoke test
 
 ```bash
-python3 算法.py --datasets SVHN --epochs 1 --max-train-samples 512 --max-test-samples 128 --timing-samples 16 --num-workers 0
+python 算法.py --datasets MNIST --epochs 1 --repeats 1 --max-train-samples 256 --max-test-samples 64 --timing-samples 8 --num-workers 0
 ```
 
-## 脚本能力
+### UFPR-AMR smoke test
 
-主脚本包含以下能力：
+```bash
+python 算法.py --datasets UFPR-AMR --epochs 1 --repeats 1 --max-train-samples 256 --max-test-samples 64 --timing-samples 8 --num-workers 0
+```
 
-- 自动下载和加载支持的数据集
-- 统一处理灰度图和 RGB 图像
-- 将不同尺寸图像统一缩放到 `32x32`
-- 自动训练 `HOG + BP` 与 `MobileNetV3`
-- 输出每个数据集上的准确率、参数量和单张推理时间
-- 最终打印汇总表，便于写实验结果
+## Output Files
 
-## 实验输出说明
+Each run creates a timestamped directory:
 
-每个数据集都会输出两份评估结果：
+```text
+runs/YYYYMMDD_HHMMSS/
+```
 
-- `Test Accuracy`
-- `Parameters`
-- `Inference`
+Key files:
 
-最后还会打印一张汇总表，便于比较：
+- `config.json`
+- `raw_results.json`
+- `summary.json`
+- `summary.csv`
+- `checkpoints/.../best.pt`
+- `analysis/.../average_confusion_matrix.png`
+- `analysis/.../per_class_accuracy.json`
 
-- 在简单灰度数据集上的表现
-- 在真实街景数据集上的表现
-- 方法的轻量化程度与泛化能力
+## How To Read Results
 
-## 数据说明
+- `summary.csv`
+  Best file for tables and quick comparisons.
+- `summary.json`
+  Aggregated metrics, per-class accuracy mean/std, average confusion matrices.
+- `raw_results.json`
+  Per-repeat metrics, seeds, split sizes, checkpoint paths, and repeat-level analysis.
 
-仓库中的 `data/` 目录仅作为本地缓存目录使用。
+## Paper Framing
 
-由于原始数据文件体积较大，默认不纳入 Git 版本管理。运行脚本时，`torchvision` 会自动下载所需数据集到本地 `data/` 目录。
+This benchmark is intended for an experimental paper about:
 
-如果你已经手动放入了数据文件，脚本也会优先复用本地缓存。
+- performance vs deployment cost
+- scenario suitability of traditional features vs lightweight CNNs
+- whether a larger CNN is justified when the accuracy gain is small
 
-## 后续可扩展方向
-
-- 增加更多数据集对比
-- 保存训练日志和实验结果到文件
-- 增加混淆矩阵与可视化分析
-- 增加命令行参数用于单独运行某个模型
-- 增加预训练权重或模型导出功能
-
+`UFPR-AMR` is included to strengthen the real-scene / industrial-scene relevance of the study.

@@ -17,6 +17,8 @@ runs/
 checkpoints/
 outputs/
 results/
+.matplotlib/
 
 # Local dataset artifacts
-data/*.mat
+data/*
+!data/README.md
