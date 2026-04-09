@@ -24,7 +24,7 @@ from matplotlib import pyplot as plt
 from PIL import Image
 from skimage.feature import hog
 from torch.utils.data import Dataset
-from torchvision.models import mobilenet_v3_small
+from torchvision.models import MobileNet_V3_Small_Weights, mobilenet_v3_small
 from torchvision.datasets import ImageFolder
 
 matplotlib.use("Agg")
@@ -37,6 +37,7 @@ SUPPORTED_DATASETS = ("SVHN", "MNIST", "FashionMNIST", "USPS", "UFPR-AMR")
 MODEL_ORDER = ("HOG + BP", "MobileNetV3")
 NUM_CLASSES = 10
 UFPR_AMR_CACHE_ROOT = Path("data") / "ufpr_amr_digits"
+GRAYSCALE_DATASETS = {"MNIST", "FashionMNIST", "USPS"}
 
 
 class HOGTransform:
@@ -77,8 +78,9 @@ class BPNetwork(nn.Module):
         return self.network(x)
 
 
-def get_cnn_model(num_classes=NUM_CLASSES):
-    model = mobilenet_v3_small(weights=None)
+def get_cnn_model(num_classes=NUM_CLASSES, pretrained=False):
+    weights = MobileNet_V3_Small_Weights.DEFAULT if pretrained else None
+    model = mobilenet_v3_small(weights=weights)
     model.classifier[3] = nn.Linear(model.classifier[3].in_features, num_classes)
     return model
 
@@ -94,7 +96,8 @@ def build_bp_transform(image_size):
 
 def build_cnn_transform(dataset_name, image_size):
     transform_steps = [transforms.Resize((image_size, image_size))]
-    if dataset_name != "SVHN":
+    # Keep true RGB information for natural/real-scene datasets such as SVHN and UFPR-AMR.
+    if dataset_name in GRAYSCALE_DATASETS:
         transform_steps.append(transforms.Grayscale(num_output_channels=3))
     transform_steps.extend(
         [
@@ -186,6 +189,29 @@ def count_parameters(model):
 def infer_hog_feature_size(dataset):
     sample_feature, _ = dataset[0]
     return int(sample_feature.numel())
+
+
+def extract_labels(dataset):
+    if isinstance(dataset, torch.utils.data.Subset):
+        parent_labels = extract_labels(dataset.dataset)
+        return [parent_labels[index] for index in dataset.indices]
+    if isinstance(dataset, UFPRAMRDataset):
+        return list(dataset.image_folder.targets)
+    if hasattr(dataset, "targets"):
+        targets = dataset.targets
+        return targets.tolist() if hasattr(targets, "tolist") else list(targets)
+    if hasattr(dataset, "labels"):
+        labels = dataset.labels
+        return labels.tolist() if hasattr(labels, "tolist") else list(labels)
+    raise ValueError(f"Unable to extract labels from dataset type: {type(dataset)}")
+
+
+def build_class_weights(dataset, num_classes=NUM_CLASSES):
+    labels = extract_labels(dataset)
+    counts = np.bincount(labels, minlength=num_classes).astype(np.float32)
+    counts[counts == 0] = 1.0
+    weights = counts.sum() / (num_classes * counts)
+    return torch.tensor(weights, dtype=torch.float32)
 
 
 def maybe_limit_indices(indices, max_samples):
@@ -506,11 +532,18 @@ def create_model_bundle(model_key, dataset_name, args, train_dataset):
         input_size = infer_hog_feature_size(train_dataset)
         model = BPNetwork(input_size=input_size, num_classes=NUM_CLASSES).to(DEVICE)
     elif model_key == "MobileNetV3":
-        model = get_cnn_model(num_classes=NUM_CLASSES).to(DEVICE)
+        use_pretrained = bool(args.mobilenet_pretrained)
+        model = get_cnn_model(num_classes=NUM_CLASSES, pretrained=use_pretrained).to(DEVICE)
+        if use_pretrained:
+            print(f"Using ImageNet-pretrained MobileNetV3 for {dataset_name}", flush=True)
     else:
         raise ValueError(f"Unknown model key: {model_key}")
 
     criterion = nn.CrossEntropyLoss()
+    if dataset_name == "UFPR-AMR" and model_key == "MobileNetV3":
+        class_weights = build_class_weights(train_dataset).to(DEVICE)
+        criterion = nn.CrossEntropyLoss(weight=class_weights)
+        print(f"Using class-weighted loss for {dataset_name} | {model_key}: {class_weights.tolist()}", flush=True)
     optimizer = optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
     scheduler = optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.epochs)
     return model, criterion, optimizer, scheduler
@@ -713,7 +746,7 @@ def build_experiment_config(args, run_dir, timestamp):
         "timestamp": timestamp,
         "output_dir": str(run_dir),
         "datasets": list(args.datasets),
-        "models": list(MODEL_ORDER),
+        "models": list(args.models),
         "seed": args.seed,
         "repeats": args.repeats,
         "val_ratio": args.val_ratio,
@@ -727,6 +760,7 @@ def build_experiment_config(args, run_dir, timestamp):
         "max_train_samples": args.max_train_samples,
         "max_test_samples": args.max_test_samples,
         "allow_nondeterministic": args.allow_nondeterministic,
+        "mobilenet_pretrained": args.mobilenet_pretrained,
         "device": str(DEVICE),
         "torch_version": torch.__version__,
         "torchvision_version": torchvision.__version__,
@@ -806,6 +840,12 @@ def parse_args():
         default=["SVHN", "MNIST", "FashionMNIST", "USPS", "UFPR-AMR"],
         help="Datasets to run. Supported: SVHN MNIST FashionMNIST USPS UFPR-AMR",
     )
+    parser.add_argument(
+        "--models",
+        nargs="+",
+        default=list(MODEL_ORDER),
+        help='Models to run. Supported: "HOG + BP" "MobileNetV3"',
+    )
     parser.add_argument("--epochs", type=int, default=20, help="Number of training epochs.")
     parser.add_argument("--batch-size", type=int, default=128, help="Training batch size.")
     parser.add_argument("--lr", type=float, default=1e-4, help="Learning rate.")
@@ -825,6 +865,11 @@ def parse_args():
     parser.add_argument("--val-ratio", type=float, default=0.1, help="Validation split ratio from the training set.")
     parser.add_argument("--output-root", type=str, default="runs", help="Root directory for experiment outputs.")
     parser.add_argument(
+        "--mobilenet-pretrained",
+        action="store_true",
+        help="Use ImageNet-pretrained weights for MobileNetV3. Recommended for UFPR-AMR extension experiments.",
+    )
+    parser.add_argument(
         "--allow-nondeterministic",
         action="store_true",
         help="Allow non-deterministic execution if deterministic algorithms are unavailable.",
@@ -837,6 +882,9 @@ def main():
     invalid = [name for name in args.datasets if name not in SUPPORTED_DATASETS]
     if invalid:
         raise ValueError(f"Unsupported datasets found: {invalid}. Supported datasets: {SUPPORTED_DATASETS}")
+    invalid_models = [name for name in args.models if name not in MODEL_ORDER]
+    if invalid_models:
+        raise ValueError(f"Unsupported models found: {invalid_models}. Supported models: {MODEL_ORDER}")
     if args.repeats < 1:
         raise ValueError("repeats must be at least 1.")
 
@@ -845,11 +893,13 @@ def main():
 
     print(f"Device: {DEVICE}")
     print(f"Datasets: {', '.join(args.datasets)}")
+    print(f"Models: {', '.join(args.models)}")
     print(
         f"Config: epochs={args.epochs}, batch_size={args.batch_size}, lr={args.lr}, "
         f"image_size={args.image_size}, eval_batch_size={args.eval_batch_size}, timing_samples={args.timing_samples}, "
         f"max_train_samples={args.max_train_samples}, max_test_samples={args.max_test_samples}, "
-        f"workers={args.num_workers}, seed={args.seed}, repeats={args.repeats}, val_ratio={args.val_ratio}"
+        f"workers={args.num_workers}, seed={args.seed}, repeats={args.repeats}, val_ratio={args.val_ratio}, "
+        f"mobilenet_pretrained={args.mobilenet_pretrained}"
     )
     print(f"Outputs will be saved to: {run_dir}")
 
@@ -857,7 +907,7 @@ def main():
     grouped_results = defaultdict(list)
 
     for dataset_name in args.datasets:
-        for model_key in MODEL_ORDER:
+        for model_key in args.models:
             for repeat_index in range(args.repeats):
                 repeat_result = run_single_repeat(dataset_name, model_key, repeat_index, args, run_dir)
                 raw_results.append(repeat_result)
@@ -865,7 +915,7 @@ def main():
 
     summaries = []
     for dataset_name in args.datasets:
-        for model_key in MODEL_ORDER:
+        for model_key in args.models:
             summaries.append(summarize_repeat_group(grouped_results[(dataset_name, model_key)]))
 
     save_experiment_outputs(run_dir, config, raw_results, summaries)
